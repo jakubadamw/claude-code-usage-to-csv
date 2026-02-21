@@ -11,8 +11,8 @@ If the project contains README.md, read it to understand the big picture of the 
 # Cargo.toml dependencies
 
 - Always check what the latest major/0.x version is so as not to go down the rabbit hole of writing code compatible with an older one.
-- Add the dependency to the top-level workspace Cargo.toml dependency definitions and refer to the verion through `workspace = true` in the crates actually using it.
-- In cargo.toml, only mention the major version, unless it's a pre-1.0 version (0.x…), then mention both the major and minor.
+- Add the dependency to the top-level workspace Cargo.toml dependency definitions and refer to the version through `workspace = true` in the crates actually using it.
+- In Cargo.toml, only mention the major version, unless it's a pre-1.0 version (0.x…), then mention both the major and minor.
 
 # Rust code
 
