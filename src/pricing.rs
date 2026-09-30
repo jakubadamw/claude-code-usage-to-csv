@@ -12,6 +12,10 @@ const LITELLM_PRICING_URL: &str =
 /// Token threshold for tiered pricing (Claude models with 1M context windows).
 const TIERED_THRESHOLD: u64 = 200_000;
 
+/// Multiplier of the base input price that Anthropic charges for 1-hour cache
+/// writes. Used when LiteLLM does not list a 1-hour cache write price for a model.
+const CACHE_WRITE_1H_INPUT_MULTIPLIER: f64 = 2.0;
+
 /// Provider prefixes to try when looking up a model name in the pricing database.
 const PROVIDER_PREFIXES: &[&str] = &[
     "anthropic/",
@@ -26,13 +30,36 @@ const PROVIDER_PREFIXES: &[&str] = &[
 pub struct ModelPricing {
     pub input_cost_per_token: Option<f64>,
     pub output_cost_per_token: Option<f64>,
+    /// The price of a cache write with the default 5-minute lifetime.
     pub cache_creation_input_token_cost: Option<f64>,
+    /// The price of a cache write with a 1-hour lifetime.
+    pub cache_creation_input_token_cost_above_1hr: Option<f64>,
     pub cache_read_input_token_cost: Option<f64>,
     // Tiered pricing for tokens above the 200k threshold.
     pub input_cost_per_token_above_200k_tokens: Option<f64>,
     pub output_cost_per_token_above_200k_tokens: Option<f64>,
     pub cache_creation_input_token_cost_above_200k_tokens: Option<f64>,
+    pub cache_creation_input_token_cost_above_1hr_above_200k_tokens: Option<f64>,
     pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
+}
+
+impl ModelPricing {
+    /// The price of a 1-hour cache write, derived from the input price if not listed.
+    fn cache_creation_1h_cost(&self) -> Option<f64> {
+        self.cache_creation_input_token_cost_above_1hr.or_else(|| {
+            self.input_cost_per_token
+                .map(|price| price * CACHE_WRITE_1H_INPUT_MULTIPLIER)
+        })
+    }
+
+    /// The tiered price of a 1-hour cache write, derived from the input price if not listed.
+    fn cache_creation_1h_cost_above_200k_tokens(&self) -> Option<f64> {
+        self.cache_creation_input_token_cost_above_1hr_above_200k_tokens
+            .or_else(|| {
+                self.input_cost_per_token_above_200k_tokens
+                    .map(|price| price * CACHE_WRITE_1H_INPUT_MULTIPLIER)
+            })
+    }
 }
 
 /// A map from model name to its pricing information.
@@ -81,15 +108,27 @@ pub fn lookup_model_pricing<'db>(
         }
     }
 
-    // Case-insensitive substring match.
+    // Case-insensitive substring match. Several keys may match, for instance the
+    // same model from different providers, so pick deterministically: first the
+    // shortest key containing the model name, as it has the fewest qualifiers,
+    // then the longest key contained in the model name, as it is the most specific.
     let lower = model_name.to_lowercase();
     database
         .iter()
-        .find(|(key, _)| {
+        .filter_map(|(key, pricing)| {
             let key_lower = key.to_lowercase();
-            key_lower.contains(&lower) || lower.contains(&key_lower)
+            let length = key_lower.len() as isize;
+            let rank = if key_lower.contains(&lower) {
+                (false, length)
+            } else if lower.contains(&key_lower) {
+                (true, -length)
+            } else {
+                return None;
+            };
+            Some((rank, key.as_str(), pricing))
         })
-        .map(|(_, pricing)| pricing)
+        .min_by_key(|(rank, key, _)| (*rank, *key))
+        .map(|(_, _, pricing)| pricing)
 }
 
 /// Calculate the tiered cost for a given number of tokens.
@@ -120,31 +159,41 @@ fn calculate_tiered_cost(
 
 /// Calculate the cost for a single usage entry from its token counts and model pricing.
 pub fn calculate_cost_from_pricing(entry: &UsageEntry, pricing: &ModelPricing) -> f64 {
+    let usage = &entry.usage;
+
     let input_cost = calculate_tiered_cost(
-        entry.input_tokens,
+        usage.input_tokens,
         pricing.input_cost_per_token,
         pricing.input_cost_per_token_above_200k_tokens,
     );
 
     let output_cost = calculate_tiered_cost(
-        entry.output_tokens,
+        usage.output_tokens,
         pricing.output_cost_per_token,
         pricing.output_cost_per_token_above_200k_tokens,
     );
 
-    let cache_creation_cost = calculate_tiered_cost(
-        entry.cache_creation_input_tokens,
+    let cache_creation_5m_cost = calculate_tiered_cost(
+        usage
+            .cache_creation_input_tokens
+            .saturating_sub(usage.cache_creation_1h_input_tokens),
         pricing.cache_creation_input_token_cost,
         pricing.cache_creation_input_token_cost_above_200k_tokens,
     );
 
+    let cache_creation_1h_cost = calculate_tiered_cost(
+        usage.cache_creation_1h_input_tokens,
+        pricing.cache_creation_1h_cost(),
+        pricing.cache_creation_1h_cost_above_200k_tokens(),
+    );
+
     let cache_read_cost = calculate_tiered_cost(
-        entry.cache_read_input_tokens,
+        usage.cache_read_input_tokens,
         pricing.cache_read_input_token_cost,
         pricing.cache_read_input_token_cost_above_200k_tokens,
     );
 
-    input_cost + output_cost + cache_creation_cost + cache_read_cost
+    input_cost + output_cost + cache_creation_5m_cost + cache_creation_1h_cost + cache_read_cost
 }
 
 /// Resolve the final cost for each entry.

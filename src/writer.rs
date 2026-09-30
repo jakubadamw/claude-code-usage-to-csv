@@ -9,8 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::loader::UsageEntry;
 
+/// Prefix of the subagent file names, which older versions of this tool used
+/// as the session ID of subagent entries.
+const LEGACY_AGENT_SESSION_ID_PREFIX: &str = "agent-";
+
 /// A single CSV row representing one API interaction step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Columns added after the initial release are appended at the end and default
+/// to empty values when reading CSV files written by older versions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CsvRecord {
     timestamp: String,
     session_id: String,
@@ -22,6 +29,30 @@ pub struct CsvRecord {
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
     cost_usd: f64,
+    #[serde(default)]
+    cache_creation_1h_input_tokens: u64,
+    #[serde(default)]
+    agent_id: String,
+}
+
+impl CsvRecord {
+    /// The key identifying a row when merging with an existing CSV file.
+    fn merge_key(&self) -> (&str, &str) {
+        (self.timestamp.as_str(), self.session_id.as_str())
+    }
+
+    /// The `(timestamp, agent_id)` key of a subagent row.
+    fn agent_key(&self) -> Option<(&str, &str)> {
+        (!self.agent_id.is_empty()).then_some((self.timestamp.as_str(), self.agent_id.as_str()))
+    }
+
+    /// The `(timestamp, agent_id)` key of a subagent row written by an older
+    /// version of this tool, which used the subagent's file name as the session ID.
+    fn legacy_agent_key(&self) -> Option<(&str, &str)> {
+        self.session_id
+            .strip_prefix(LEGACY_AGENT_SESSION_ID_PREFIX)
+            .map(|agent_id| (self.timestamp.as_str(), agent_id))
+    }
 }
 
 impl From<&UsageEntry> for CsvRecord {
@@ -32,11 +63,13 @@ impl From<&UsageEntry> for CsvRecord {
             cwd: entry.cwd.clone(),
             model: entry.model.clone(),
             version: entry.version.clone(),
-            input_tokens: entry.input_tokens,
-            output_tokens: entry.output_tokens,
-            cache_creation_input_tokens: entry.cache_creation_input_tokens,
-            cache_read_input_tokens: entry.cache_read_input_tokens,
+            input_tokens: entry.usage.input_tokens,
+            output_tokens: entry.usage.output_tokens,
+            cache_creation_input_tokens: entry.usage.cache_creation_input_tokens,
+            cache_read_input_tokens: entry.usage.cache_read_input_tokens,
             cost_usd: entry.cost_usd.unwrap_or(0.0),
+            cache_creation_1h_input_tokens: entry.usage.cache_creation_1h_input_tokens,
+            agent_id: entry.agent_id.clone(),
         }
     }
 }
@@ -123,12 +156,37 @@ fn read_existing_records(path: &Path) -> anyhow::Result<Vec<CsvRecord>> {
         .collect()
 }
 
-/// Build a dedup set of `(timestamp, session_id)` pairs from existing records.
-fn dedup_set(records: &[CsvRecord]) -> HashSet<(&str, &str)> {
-    records
-        .iter()
-        .map(|record| (record.timestamp.as_str(), record.session_id.as_str()))
+/// Merge freshly loaded records into the records of an existing CSV file.
+///
+/// Fresh records replace existing ones with the same `(timestamp, session_id)`
+/// key, as a row may have been written while its API response was still being
+/// logged. Subagent rows written by older versions of this tool under their
+/// legacy session ID are replaced as well. Existing rows with no fresh
+/// counterpart are kept, since their JSONL data may have been cleaned up since.
+fn merge_records(existing: Vec<CsvRecord>, fresh: Vec<CsvRecord>) -> Vec<CsvRecord> {
+    let fresh_keys: HashSet<(&str, &str)> = fresh.iter().map(CsvRecord::merge_key).collect();
+    let fresh_agent_keys: HashSet<(&str, &str)> =
+        fresh.iter().filter_map(CsvRecord::agent_key).collect();
+
+    let kept: Vec<CsvRecord> = existing
+        .into_iter()
+        .filter(|record| {
+            !fresh_keys.contains(&record.merge_key())
+                && !record
+                    .legacy_agent_key()
+                    .is_some_and(|key| fresh_agent_keys.contains(&key))
+        })
+        .collect();
+
+    kept.into_iter()
+        .chain(fresh)
+        .sorted_by(compare_records)
         .collect()
+}
+
+/// Order records chronologically, breaking ties by session ID.
+fn compare_records(left: &CsvRecord, right: &CsvRecord) -> std::cmp::Ordering {
+    left.merge_key().cmp(&right.merge_key())
 }
 
 /// Write usage entries to hourly CSV files in the output directory.
@@ -136,8 +194,8 @@ fn dedup_set(records: &[CsvRecord]) -> HashSet<(&str, &str)> {
 /// - **Frozen slots** (existing files not eligible for merging): new entries
 ///   for these hours are dropped.
 /// - **Mergeable slots** (existing files eligible for merging): the file is
-///   read, new entries not already present are appended, and the file is
-///   rewritten sorted by timestamp.
+///   read, entries already present are updated, new entries are appended, and
+///   the file is rewritten sorted by timestamp if anything changed.
 /// - **New slots** (no existing file): a new file is created.
 ///
 /// Returns `(files_created, files_merged)`.
@@ -168,23 +226,20 @@ pub fn write_csv_files(
         let all_records = if let Some(existing_path) = existing.path_for_slot(slot) {
             // Merge with existing file.
             let existing_records = read_existing_records(existing_path)?;
-            let existing_keys = dedup_set(&existing_records);
-
-            let new_records: Vec<CsvRecord> = slot_entries
+            let fresh_records = slot_entries
                 .iter()
-                .filter(|entry| {
-                    let ts = entry.timestamp.to_rfc3339();
-                    !existing_keys.contains(&(ts.as_str(), entry.session_id.as_str()))
-                })
                 .map(|entry| CsvRecord::from(*entry))
                 .collect();
 
-            if new_records.is_empty() {
+            let merged = merge_records(existing_records.clone(), fresh_records);
+            let unchanged = existing_records
+                .into_iter()
+                .sorted_by(compare_records)
+                .eq(merged.iter().cloned());
+            if unchanged {
                 continue;
             }
 
-            let mut merged = existing_records;
-            merged.extend(new_records);
             files_merged += 1;
             merged
         } else {
@@ -204,7 +259,10 @@ pub fn write_csv_files(
 
 /// Write a sorted list of records to a CSV file (overwrites).
 fn write_records(path: &Path, records: &[CsvRecord]) -> anyhow::Result<()> {
-    let sorted: Vec<&CsvRecord> = records.iter().sorted_by_key(|r| &r.timestamp).collect();
+    let sorted: Vec<&CsvRecord> = records
+        .iter()
+        .sorted_by(|left, right| compare_records(left, right))
+        .collect();
 
     let mut csv_writer = csv::Writer::from_path(path)
         .with_context(|| format!("Failed to create CSV file: {}", path.display()))?;

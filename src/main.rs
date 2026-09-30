@@ -51,10 +51,7 @@ fn main() -> anyhow::Result<()> {
     let existing = writer::find_existing_files(&args.output_dir)
         .context("Failed to scan existing CSV files")?;
     if !existing.is_empty() {
-        eprintln!(
-            "Found {} existing hourly CSV file(s).",
-            existing.len()
-        );
+        eprintln!("Found {} existing hourly CSV file(s).", existing.len());
     }
 
     // 4. Parse all entries from JSONL files.
